@@ -16,7 +16,7 @@ public:
 	static constexpr const char* PluginID = "c2bceb24-3336-4c25-9951-56ef3bdb9b19";
 
 	// Increase when anything in this file changes.
-	static constexpr int InterfaceVersion = 1;
+	static constexpr int InterfaceVersion = 2;
 
 	struct VariableLengthRecord
 	{
@@ -106,4 +106,7 @@ public:
 
 	// Positions are X, Y and Z of every point, Colors are R, G and B of every point or empty. ScaleFactor is precision of saved positions.
 	virtual bool SaveFile(const std::string& FilePath, const std::vector<double>& Positions, const std::vector<uint16_t>& Colors, bool bCompressed, double ScaleFactor = 0.001) = 0;
+
+	// Frees data of the last read or imported file, pointers returned by ReadFile and GetLastLoadedData are not valid after that.
+	virtual void ReleaseLastLoadedData() = 0;
 };

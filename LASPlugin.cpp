@@ -170,6 +170,76 @@ static LASPluginInterface::PointAttributes ConvertPointAttributes(const laszip_p
 	return Result;
 }
 
+static bool ReadPartOfLASFile(const std::string& FilePath, laszip_U64 FirstPointIndex, laszip_U64 PointCountToRead, bool bReadAttributes, bool bHasColors, bool bExtendedPointFormat, LASPluginInterface::FileData& OutData, std::vector<FEPointCloudVertexDouble>* OutVertices)
+{
+	laszip_POINTER LaszipReader;
+	if (laszip_create(&LaszipReader))
+		return false;
+
+	laszip_BOOL bIsCompressed = 0;
+	if (laszip_open_reader(LaszipReader, FilePath.c_str(), &bIsCompressed))
+	{
+		CloseAndDestroyReader(LaszipReader, false);
+		return false;
+	}
+
+	laszip_header* FileHeader;
+	laszip_point* CurrentPointPointer;
+	if (laszip_get_header_pointer(LaszipReader, &FileHeader) || laszip_get_point_pointer(LaszipReader, &CurrentPointPointer) || (FirstPointIndex > 0 && laszip_seek_point(LaszipReader, FirstPointIndex)))
+	{
+		CloseAndDestroyReader(LaszipReader, true);
+		return false;
+	}
+
+	for (laszip_U64 PointIndex = FirstPointIndex; PointIndex < FirstPointIndex + PointCountToRead; PointIndex++)
+	{
+		if (laszip_read_point(LaszipReader))
+		{
+			CloseAndDestroyReader(LaszipReader, true);
+			return false;
+		}
+
+		const double X = CurrentPointPointer->X * FileHeader->x_scale_factor + FileHeader->x_offset;
+		const double Y = CurrentPointPointer->Y * FileHeader->y_scale_factor + FileHeader->y_offset;
+		const double Z = CurrentPointPointer->Z * FileHeader->z_scale_factor + FileHeader->z_offset;
+
+		if (OutVertices != nullptr)
+		{
+			FEPointCloudVertexDouble& Vertex = (*OutVertices)[PointIndex];
+			Vertex.X = X;
+			Vertex.Y = Y;
+			Vertex.Z = Z;
+
+			Vertex.R = unsigned char(CurrentPointPointer->rgb[0] / float(1 << 16) * 255);
+			Vertex.G = unsigned char(CurrentPointPointer->rgb[1] / float(1 << 16) * 255);
+			Vertex.B = unsigned char(CurrentPointPointer->rgb[2] / float(1 << 16) * 255);
+		}
+		else
+		{
+			OutData.Positions[PointIndex * 3] = X;
+			OutData.Positions[PointIndex * 3 + 1] = Y;
+			OutData.Positions[PointIndex * 3 + 2] = Z;
+
+			if (bHasColors)
+			{
+				OutData.Colors[PointIndex * 3] = CurrentPointPointer->rgb[0];
+				OutData.Colors[PointIndex * 3 + 1] = CurrentPointPointer->rgb[1];
+				OutData.Colors[PointIndex * 3 + 2] = CurrentPointPointer->rgb[2];
+			}
+		}
+
+		if (bReadAttributes)
+		{
+			OutData.Attributes[PointIndex] = ConvertPointAttributes(*CurrentPointPointer, bExtendedPointFormat);
+			if (OutData.ExtraBytesPerPoint > 0 && CurrentPointPointer->extra_bytes != nullptr)
+				std::memcpy(OutData.ExtraBytes.data() + PointIndex * OutData.ExtraBytesPerPoint, CurrentPointPointer->extra_bytes, OutData.ExtraBytesPerPoint);
+		}
+	}
+
+	CloseAndDestroyReader(LaszipReader, true);
+	return true;
+}
+
 bool LASPlugin::ReadLASFile(const std::string& FilePath, bool bReadAttributes, FileData& OutData, std::vector<FEPointCloudVertexDouble>* OutVertices)
 {
 	if (FilePath.empty())
@@ -257,59 +327,42 @@ bool LASPlugin::ReadLASFile(const std::string& FilePath, bool bReadAttributes, F
 		OutData.ExtraBytes.resize(PointCount * OutData.ExtraBytesPerPoint);
 	}
 
-	laszip_U64 PointIndex = 0;
-	while (PointIndex < PointCount)
+	CloseAndDestroyReader(LaszipReader, true);
+
+	// Parts of the file are read at the same time, each part by its own reader that starts from the first point of the part.
+	const laszip_U64 MinimalPointCountPerThread = 1000000;
+	const laszip_U64 ThreadCount = std::max<laszip_U64>(1, std::min<laszip_U64>(THREAD_POOL.GetLogicalCoreCount(), PointCount / MinimalPointCountPerThread));
+	std::vector<char> PartWasRead(ThreadCount, 0);
+	std::vector<FEUUID> ThreadIDs;
+	for (laszip_U64 ThreadIndex = 0; ThreadIndex < ThreadCount; ThreadIndex++)
 	{
-		if (laszip_read_point(LaszipReader))
+		const laszip_U64 FirstPointIndex = PointCount * ThreadIndex / ThreadCount;
+		const laszip_U64 PointCountToRead = PointCount * (ThreadIndex + 1) / ThreadCount - FirstPointIndex;
+
+		ThreadIDs.push_back(THREAD_POOL.CreateLightThread());
+		THREAD_POOL.ExecuteLightThread(ThreadIDs.back(), [&, ThreadIndex, FirstPointIndex, PointCountToRead]() {
+			PartWasRead[ThreadIndex] = ReadPartOfLASFile(FilePath, FirstPointIndex, PointCountToRead, bReadAttributes, bHasColors, bExtendedPointFormat, OutData, OutVertices);
+		});
+	}
+
+	for (size_t i = 0; i < ThreadIDs.size(); i++)
+		THREAD_POOL.WaitForLightThread(ThreadIDs[i]);
+
+	for (size_t i = 0; i < ThreadIDs.size(); i++)
+		THREAD_POOL.RemoveLightThread(ThreadIDs[i]);
+
+	for (size_t i = 0; i < PartWasRead.size(); i++)
+	{
+		if (!PartWasRead[i])
 		{
-			LOG.Add("LASPlugin::ReadLASFile: reading point from laszip reader failed", "LAS_PLUGIN", FE_LOG_ERROR);
-			CloseAndDestroyReader(LaszipReader, true);
+			LOG.Add("LASPlugin::ReadLASFile: reading points from laszip reader failed", "LAS_PLUGIN", FE_LOG_ERROR);
 			if (OutVertices != nullptr)
 				OutVertices->clear();
 
 			return false;
 		}
-
-		const double X = CurrentPointPointer->X * FileHeader->x_scale_factor + FileHeader->x_offset;
-		const double Y = CurrentPointPointer->Y * FileHeader->y_scale_factor + FileHeader->y_offset;
-		const double Z = CurrentPointPointer->Z * FileHeader->z_scale_factor + FileHeader->z_offset;
-
-		if (OutVertices != nullptr)
-		{
-			FEPointCloudVertexDouble& Vertex = (*OutVertices)[PointIndex];
-			Vertex.X = X;
-			Vertex.Y = Y;
-			Vertex.Z = Z;
-
-			Vertex.R = unsigned char(CurrentPointPointer->rgb[0] / float(1 << 16) * 255);
-			Vertex.G = unsigned char(CurrentPointPointer->rgb[1] / float(1 << 16) * 255);
-			Vertex.B = unsigned char(CurrentPointPointer->rgb[2] / float(1 << 16) * 255);
-		}
-		else
-		{
-			OutData.Positions[PointIndex * 3] = X;
-			OutData.Positions[PointIndex * 3 + 1] = Y;
-			OutData.Positions[PointIndex * 3 + 2] = Z;
-
-			if (bHasColors)
-			{
-				OutData.Colors[PointIndex * 3] = CurrentPointPointer->rgb[0];
-				OutData.Colors[PointIndex * 3 + 1] = CurrentPointPointer->rgb[1];
-				OutData.Colors[PointIndex * 3 + 2] = CurrentPointPointer->rgb[2];
-			}
-		}
-
-		if (bReadAttributes)
-		{
-			OutData.Attributes[PointIndex] = ConvertPointAttributes(*CurrentPointPointer, bExtendedPointFormat);
-			if (OutData.ExtraBytesPerPoint > 0 && CurrentPointPointer->extra_bytes != nullptr)
-				std::memcpy(OutData.ExtraBytes.data() + PointIndex * OutData.ExtraBytesPerPoint, CurrentPointPointer->extra_bytes, OutData.ExtraBytesPerPoint);
-		}
-
-		PointIndex++;
 	}
 
-	CloseAndDestroyReader(LaszipReader, true);
 	return true;
 }
 
@@ -585,4 +638,9 @@ bool LASPlugin::SaveFile(const std::string& FilePath, const std::vector<double>&
 			Color[j] = Colors.empty() ? 0 : Colors[Index * 3 + j];
 		}
 	}, bCompressed, ScaleFactor, Offset);
+}
+
+void LASPlugin::ReleaseLastLoadedData()
+{
+	LastLoadedData.reset();
 }

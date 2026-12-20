@@ -29,4 +29,5 @@ public:
 	void SetKeepAttributesOnImport(bool NewValue) override;
 	bool IsKeepingAttributesOnImport() const override;
 	bool SaveFile(const std::string& FilePath, const std::vector<double>& Positions, const std::vector<uint16_t>& Colors, bool bCompressed, double ScaleFactor) override;
+	void ReleaseLastLoadedData() override;
 };
