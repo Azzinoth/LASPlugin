@@ -14,8 +14,8 @@ class LASPlugin : public FEPluginCore, public LASPluginInterface
 	std::unique_ptr<FileData> LastLoadedData;
 	bool bKeepAttributesOnImport = false;
 
-	// With OutVertices positions and colors are saved there instead of OutData.
-	bool ReadLASFile(const std::string& FilePath, bool bReadAttributes, FileData& OutData, std::vector<FEPointCloudVertexDouble>* OutVertices);
+	// With OutVertices or OnPoint positions and colors are saved there instead of OutData.
+	bool ReadLASFile(const std::string& FilePath, bool bReadAttributes, FileData& OutData, std::vector<FEPointCloudVertexDouble>* OutVertices, const std::function<void(size_t PointCount)>& OnPointCount = nullptr, const std::function<void(size_t Index, const int32_t* RawPosition, const uint16_t* Color)>& OnPoint = nullptr);
 	bool WriteLASFile(const std::string& FilePath, size_t PointCount, const std::function<void(size_t Index, double* Position, uint16_t* Color)>& GetPoint, bool bIsCompressed, double ScaleFactor, const double* Offset);
 	std::vector<FEObject*> ImportPointCloud(const std::string& FilePath);
 	bool ExportPointCloud(FEObject* Object, const std::string& FilePath, bool bIsCompressed);
@@ -30,4 +30,5 @@ public:
 	bool IsKeepingAttributesOnImport() const override;
 	bool SaveFile(const std::string& FilePath, const std::vector<double>& Positions, const std::vector<uint16_t>& Colors, bool bCompressed, double ScaleFactor) override;
 	void ReleaseLastLoadedData() override;
+	bool ReadPoints(const std::string& FilePath, FileHeader& OutHeader, const std::function<void(size_t PointCount)>& OnPointCount, const std::function<void(size_t Index, const int32_t* RawPosition, const uint16_t* Color)>& OnPoint) override;
 };

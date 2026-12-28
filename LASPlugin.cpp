@@ -131,7 +131,7 @@ static void ConvertHeader(const laszip_header& Source, LASPluginInterface::FileH
 	}
 }
 
-static LASPluginInterface::PointAttributes ConvertPointAttributes(const laszip_point& Point, bool bExtendedPointFormat)
+static LASPluginInterface::PointAttributes ConvertPointAttributes(const laszip_point& Point, bool bExtendedPointFormat, bool bHasNearInfrared)
 {
 	LASPluginInterface::PointAttributes Result;
 	Result.Intensity = Point.intensity;
@@ -140,7 +140,8 @@ static LASPluginInterface::PointAttributes ConvertPointAttributes(const laszip_p
 	Result.UserData = Point.user_data;
 	Result.PointSourceID = Point.point_source_ID;
 	Result.GPSTime = Point.gps_time;
-	Result.NearInfrared = Point.rgb[3];
+	if (bHasNearInfrared)
+		Result.NearInfrared = Point.rgb[3];
 
 	// Point formats 6-10 of LAS 1.4 store these values in extended fields.
 	if (bExtendedPointFormat)
@@ -170,7 +171,7 @@ static LASPluginInterface::PointAttributes ConvertPointAttributes(const laszip_p
 	return Result;
 }
 
-static bool ReadPartOfLASFile(const std::string& FilePath, laszip_U64 FirstPointIndex, laszip_U64 PointCountToRead, bool bReadAttributes, bool bHasColors, bool bExtendedPointFormat, LASPluginInterface::FileData& OutData, std::vector<FEPointCloudVertexDouble>* OutVertices)
+static bool ReadPartOfLASFile(const std::string& FilePath, laszip_U64 FirstPointIndex, laszip_U64 PointCountToRead, bool bReadAttributes, bool bHasColors, bool bExtendedPointFormat, LASPluginInterface::FileData& OutData, std::vector<FEPointCloudVertexDouble>* OutVertices, const std::function<void(size_t Index, const int32_t* RawPosition, const uint16_t* Color)>& OnPoint)
 {
 	laszip_POINTER LaszipReader;
 	if (laszip_create(&LaszipReader))
@@ -191,12 +192,20 @@ static bool ReadPartOfLASFile(const std::string& FilePath, laszip_U64 FirstPoint
 		return false;
 	}
 
+	const bool bHasNearInfrared = FileHeader->point_data_format == 8 || FileHeader->point_data_format == 10;
 	for (laszip_U64 PointIndex = FirstPointIndex; PointIndex < FirstPointIndex + PointCountToRead; PointIndex++)
 	{
 		if (laszip_read_point(LaszipReader))
 		{
 			CloseAndDestroyReader(LaszipReader, true);
 			return false;
+		}
+
+		if (OnPoint != nullptr)
+		{
+			const int32_t RawPosition[3] = { CurrentPointPointer->X, CurrentPointPointer->Y, CurrentPointPointer->Z };
+			OnPoint(PointIndex, RawPosition, bHasColors ? CurrentPointPointer->rgb : nullptr);
+			continue;
 		}
 
 		const double X = CurrentPointPointer->X * FileHeader->x_scale_factor + FileHeader->x_offset;
@@ -210,9 +219,12 @@ static bool ReadPartOfLASFile(const std::string& FilePath, laszip_U64 FirstPoint
 			Vertex.Y = Y;
 			Vertex.Z = Z;
 
-			Vertex.R = unsigned char(CurrentPointPointer->rgb[0] / float(1 << 16) * 255);
-			Vertex.G = unsigned char(CurrentPointPointer->rgb[1] / float(1 << 16) * 255);
-			Vertex.B = unsigned char(CurrentPointPointer->rgb[2] / float(1 << 16) * 255);
+			if (bHasColors)
+			{
+				Vertex.R = unsigned char(CurrentPointPointer->rgb[0] / float(1 << 16) * 255);
+				Vertex.G = unsigned char(CurrentPointPointer->rgb[1] / float(1 << 16) * 255);
+				Vertex.B = unsigned char(CurrentPointPointer->rgb[2] / float(1 << 16) * 255);
+			}
 		}
 		else
 		{
@@ -230,7 +242,7 @@ static bool ReadPartOfLASFile(const std::string& FilePath, laszip_U64 FirstPoint
 
 		if (bReadAttributes)
 		{
-			OutData.Attributes[PointIndex] = ConvertPointAttributes(*CurrentPointPointer, bExtendedPointFormat);
+			OutData.Attributes[PointIndex] = ConvertPointAttributes(*CurrentPointPointer, bExtendedPointFormat, bHasNearInfrared);
 			if (OutData.ExtraBytesPerPoint > 0 && CurrentPointPointer->extra_bytes != nullptr)
 				std::memcpy(OutData.ExtraBytes.data() + PointIndex * OutData.ExtraBytesPerPoint, CurrentPointPointer->extra_bytes, OutData.ExtraBytesPerPoint);
 		}
@@ -240,7 +252,7 @@ static bool ReadPartOfLASFile(const std::string& FilePath, laszip_U64 FirstPoint
 	return true;
 }
 
-bool LASPlugin::ReadLASFile(const std::string& FilePath, bool bReadAttributes, FileData& OutData, std::vector<FEPointCloudVertexDouble>* OutVertices)
+bool LASPlugin::ReadLASFile(const std::string& FilePath, bool bReadAttributes, FileData& OutData, std::vector<FEPointCloudVertexDouble>* OutVertices, const std::function<void(size_t PointCount)>& OnPointCount, const std::function<void(size_t Index, const int32_t* RawPosition, const uint16_t* Color)>& OnPoint)
 {
 	if (FilePath.empty())
 	{
@@ -309,7 +321,11 @@ bool LASPlugin::ReadLASFile(const std::string& FilePath, bool bReadAttributes, F
 	const bool bHasColors = PointFormat == 2 || PointFormat == 3 || PointFormat == 5 || PointFormat == 7 || PointFormat == 8 || PointFormat == 10;
 	const bool bExtendedPointFormat = PointFormat >= 6;
 
-	if (OutVertices != nullptr)
+	if (OnPoint != nullptr)
+	{
+		OnPointCount(PointCount);
+	}
+	else if (OutVertices != nullptr)
 	{
 		OutVertices->resize(PointCount);
 	}
@@ -341,7 +357,7 @@ bool LASPlugin::ReadLASFile(const std::string& FilePath, bool bReadAttributes, F
 
 		ThreadIDs.push_back(THREAD_POOL.CreateLightThread());
 		THREAD_POOL.ExecuteLightThread(ThreadIDs.back(), [&, ThreadIndex, FirstPointIndex, PointCountToRead]() {
-			PartWasRead[ThreadIndex] = ReadPartOfLASFile(FilePath, FirstPointIndex, PointCountToRead, bReadAttributes, bHasColors, bExtendedPointFormat, OutData, OutVertices);
+			PartWasRead[ThreadIndex] = ReadPartOfLASFile(FilePath, FirstPointIndex, PointCountToRead, bReadAttributes, bHasColors, bExtendedPointFormat, OutData, OutVertices, OnPoint);
 		});
 	}
 
@@ -592,6 +608,16 @@ const LASPluginInterface::FileData* LASPlugin::ReadFile(const std::string& FileP
 
 	LastLoadedData = std::move(NewData);
 	return LastLoadedData.get();
+}
+
+bool LASPlugin::ReadPoints(const std::string& FilePath, FileHeader& OutHeader, const std::function<void(size_t PointCount)>& OnPointCount, const std::function<void(size_t Index, const int32_t* RawPosition, const uint16_t* Color)>& OnPoint)
+{
+	FileData Data;
+	if (!ReadLASFile(FilePath, false, Data, nullptr, OnPointCount, OnPoint))
+		return false;
+
+	OutHeader = std::move(Data.Header);
+	return true;
 }
 
 const LASPluginInterface::FileData* LASPlugin::GetLastLoadedData() const

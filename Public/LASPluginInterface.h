@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -16,7 +17,7 @@ public:
 	static constexpr const char* PluginID = "c2bceb24-3336-4c25-9951-56ef3bdb9b19";
 
 	// Increase when anything in this file changes.
-	static constexpr int InterfaceVersion = 2;
+	static constexpr int InterfaceVersion = 3;
 
 	struct VariableLengthRecord
 	{
@@ -109,4 +110,9 @@ public:
 
 	// Frees data of the last read or imported file, pointers returned by ReadFile and GetLastLoadedData are not valid after that.
 	virtual void ReleaseLastLoadedData() = 0;
+
+	// Reads points without keeping them in plugin, so application could save them in its own format.
+	// OnPointCount is called once before the first point, then OnPoint is called for every point from several threads at the same time.
+	// RawPosition is X, Y and Z without scale and offset of the file, Color is R, G and B or nullptr if point format has no colors.
+	virtual bool ReadPoints(const std::string& FilePath, FileHeader& OutHeader, const std::function<void(size_t PointCount)>& OnPointCount, const std::function<void(size_t Index, const int32_t* RawPosition, const uint16_t* Color)>& OnPoint) = 0;
 };
